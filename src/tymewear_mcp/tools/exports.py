@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from httpx import Response
@@ -13,6 +13,7 @@ from tymewear_mcp.client.http import TymeClient
 EXPORT_DIR = Path.home() / "Downloads" / "tymewear"
 MAX_FIT_RESPONSE_BYTES = 16 * 1024 * 1024
 FIT_DOWNLOAD_HOSTS = frozenset({"tymewear-production-files.s3.amazonaws.com"})
+_FIT_BUCKET_HOST = re.compile(r"tymewear-production-files[.]s3(?:[.][a-z0-9-]+)?[.]amazonaws[.]com")
 
 
 def _extract_filename(resp: Response) -> str | None:
@@ -68,23 +69,94 @@ def _save_export(resp: Response, activity_id: str, extension: str) -> dict[str, 
     return result
 
 
+def _response_is_html(resp: Response) -> bool:
+    content_type = resp.headers.get("content-type", "")
+    if "text/html" in content_type:
+        return True
+    head = resp.content[:64].lstrip().lower()
+    return head.startswith(b"<!doctype") or head.startswith(b"<html")
+
+
+def _bytes_are_html(content_type: str, content: bytes) -> bool:
+    if "text/html" in content_type:
+        return True
+    head = content[:64].lstrip().lower()
+    return head.startswith(b"<!doctype") or head.startswith(b"<html")
+
+
+def _activity_file_attempts(activity_id: str, file_key: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """Dashboard file routes: ``/v2/api/activities/{id}/files/{key}/content|download/``."""
+    safe_key = quote(file_key, safe="")
+    base = f"/v2/api/activities/{activity_id}/files/{safe_key}"
+    return [
+        ("GET", f"{base}/content/", {}),
+        ("GET", f"{base}/download/", {"params": {"redirect": "0"}}),
+    ]
+
+
+def _fit_export_attempts(activity_id: str) -> list[tuple[str, str, dict[str, Any]]]:
+    return [
+        ("POST", "/v2/api/activities/export-fit/", {"json": {"activity_id": activity_id}}),
+        ("GET", f"/api/activities/{activity_id}/fit/", {}),
+        *_activity_file_attempts(activity_id, "fit"),
+    ]
+
+
+async def _raw_response(client: Any, method: str, path: str, options: dict[str, Any]) -> Response:
+    if method == "POST":
+        response = await client.post_raw(path, **options)
+    else:
+        response = await client.get_raw(path, **options)
+    return cast(Response, response)
+
+
+async def _first_export_response(
+    client: Any,
+    attempts: list[tuple[str, str, dict[str, Any]]],
+) -> Response:
+    last_error: httpx.HTTPStatusError | None = None
+    saw_html = False
+    for method, path, options in attempts:
+        try:
+            resp = await _raw_response(client, method, path, options)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {403, 404}:
+                raise
+            last_error = exc
+            continue
+        if _response_is_html(resp):
+            saw_html = True
+            continue
+        return resp
+    if last_error is not None:
+        raise last_error
+    if saw_html:
+        raise ValueError("export returned an HTML page")
+    raise ValueError("export is not available")
+
+
 async def export_csv(client: TymeClient, activity_id: str) -> dict[str, Any]:
-    resp = await client.post_raw("/v2/api/activities/export-csv/", json={"activity_id": activity_id})
+    try:
+        resp = await client.post_raw("/v2/api/activities/export-csv/", json={"activity_id": activity_id})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in {403, 404}:
+            raise
+        resp = await _first_export_response(client, _activity_file_attempts(activity_id, "csv"))
     return _save_export(resp, activity_id, "csv")
 
 
 async def export_csv_full(client: TymeClient, activity_id: str) -> dict[str, Any]:
-    resp = await client.post_raw("/v2/api/activities/export-csv-full/", json={"activity_id": activity_id})
+    try:
+        resp = await client.post_raw("/v2/api/activities/export-csv-full/", json={"activity_id": activity_id})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in {403, 404}:
+            raise
+        resp = await _first_export_response(client, _activity_file_attempts(activity_id, "csv"))
     return _save_export(resp, activity_id, "csv")
 
 
 async def _fetch_fit_response(client: TymeClient, activity_id: str) -> Response:
-    try:
-        return await client.post_raw("/v2/api/activities/export-fit/", json={"activity_id": activity_id})
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code not in {403, 404}:
-            raise
-        return await client.get_raw(f"/api/activities/{activity_id}/fit/")
+    return await _first_export_response(client, _fit_export_attempts(activity_id))
 
 
 def _validate_fit_download_url(value: Any) -> str:
@@ -95,9 +167,10 @@ def _validate_fit_download_url(value: Any) -> str:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("FIT download URL has an invalid port") from exc
+    hostname = parsed.hostname.lower() if isinstance(parsed.hostname, str) else ""
     if (
         parsed.scheme != "https"
-        or parsed.hostname not in FIT_DOWNLOAD_HOSTS
+        or (hostname not in FIT_DOWNLOAD_HOSTS and _FIT_BUCKET_HOST.fullmatch(hostname) is None)
         or parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
@@ -162,18 +235,27 @@ async def _read_limited_response(resp: Response) -> bytes:
 
 
 async def _stream_fit_response(client: TymeClient, activity_id: str) -> tuple[str, bytes]:
-    try:
-        async with client.stream_raw(
-            "POST",
-            "/v2/api/activities/export-fit/",
-            json={"activity_id": activity_id},
-        ) as resp:
-            return resp.headers.get("content-type", ""), await _read_limited_response(resp)
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code not in {403, 404}:
-            raise
-    async with client.stream_raw("GET", f"/api/activities/{activity_id}/fit/") as resp:
-        return resp.headers.get("content-type", ""), await _read_limited_response(resp)
+    last_error: httpx.HTTPStatusError | None = None
+    saw_html = False
+    for method, path, options in _fit_export_attempts(activity_id):
+        try:
+            async with client.stream_raw(method, path, **options) as resp:
+                content_type = resp.headers.get("content-type", "")
+                content = await _read_limited_response(resp)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {403, 404}:
+                raise
+            last_error = exc
+            continue
+        if _bytes_are_html(content_type, content):
+            saw_html = True
+            continue
+        return content_type, content
+    if last_error is not None:
+        raise last_error
+    if saw_html:
+        raise ValueError("FIT export returned an HTML page")
+    raise ValueError("FIT export is not available")
 
 
 async def fetch_fit_bytes(
