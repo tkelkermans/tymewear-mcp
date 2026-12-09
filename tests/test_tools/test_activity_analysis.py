@@ -98,8 +98,9 @@ class ReadOnlyClient:
         self.fit_reads: list[str] = []
 
     async def get(self, path: str, **kwargs: Any) -> Any:
-        assert not kwargs
         self.read_paths.append(path)
+        if path not in self.responses:
+            raise _http_error(404)
         result = self.responses[path]
         if isinstance(result, BaseException):
             raise result
@@ -115,7 +116,6 @@ class ReadOnlyClient:
 
     async def get_raw(self, path: str, **kwargs: Any) -> httpx.Response:
         self.fit_reads.append(path)
-        assert not kwargs
         if isinstance(self.fit, BaseException):
             raise self.fit
         return httpx.Response(200, content=self.fit, headers={"content-type": "application/octet-stream"})
@@ -520,7 +520,7 @@ async def test_requested_missing_channel_is_explicit_and_not_inferred_from_other
         "coverage_pct": 0.0,
         "provenance": {
             "selection": "per_channel_per_elapsed_second",
-            "source_priority": ["processed_data", "new_processed_data", "fit_export"],
+            "source_priority": ["processed_data", "new_processed_data", "activity_series", "fit_export"],
             "selected_sample_counts": {},
             "fields": {},
         },
@@ -529,7 +529,10 @@ async def test_requested_missing_channel_is_explicit_and_not_inferred_from_other
             "reason": "requested_channel_not_available",
             "source": "activity_analysis",
         },
-        "detail": "No heart_rate samples were found in processed data, new processed data, or the FIT export.",
+        "detail": (
+            "No heart_rate samples were found in processed data, new processed data, "
+            "the activity series, or the FIT export."
+        ),
     }
     assert result["summary"]["raw_channel_completeness"]["channels"]["heart_rate"]["state"] == "unknown"
 
@@ -1100,3 +1103,73 @@ async def test_dashboard_fit_units_reach_the_stream() -> None:
     assert intervals["intervals"][0]["source"] == "fit_lap"
     assert intervals["intervals"][0]["end_seconds"] == 120
     assert intervals["intervals"][0]["stats"]["ventilation"]["sample_count"] == 2
+
+
+def _series_columns() -> list[Any]:
+    columns: list[Any] = [None] * 15
+    columns[0] = [0, 1, 2]
+    columns[5] = [1.1, 1.2, 1.3]  # rejected N/s/kg "Power"
+    columns[6] = [39.0, 40.0, 41.0]
+    columns[8] = [80.0, 90.0, 96.4]
+    columns[9] = [220.0, 222.4, 224.0]
+    columns[12] = [200.0, 228.0, 256.0]
+    columns[13] = [139.0, 140.0, 141.0]
+    columns[14] = [80, 81, 82]
+    return columns
+
+
+def _metrics_config() -> dict[str, list[Any]]:
+    return {
+        "Time": ["s", 0, "line", 0, "", 0],
+        "Power": ["N/s/kg", 5, "line", 1, "", 0],
+        "Breathing Rate": ["brpm", 6, "line", 1, "", 0],
+        "Minute Volume": ["vol/min", 8, "line", 1, "", 0],
+        "Tidal Volume": ["vol/br", 9, "line", 1, "", 0],
+        "Bike Power": ["W", 12, "line", 1, "", 0],
+        "Heart Rate": ["bpm", 13, "line", 1, "", 0],
+        "Cadence": ["rpm", 14, "line", 1, "", 0],
+        "VE Reserve": ["%", 20, "line", 9, "", 1],
+    }
+
+
+async def test_dashboard_activity_series_supplies_samples_when_legacy_routes_404() -> None:
+    client = ReadOnlyClient(
+        processed=_http_error(404),
+        new_processed=_http_error(404),
+        fit=_http_error(404),
+    )
+    client.responses["/metrics-config/"] = _metrics_config()
+    client.responses[f"/v2/api/activities/{ACTIVITY_ID}/x/"] = {"x_length": 3, "x": _series_columns()}
+
+    result = await _analyze(
+        client,
+        channels=["ventilation", "breathing_rate", "tidal_volume", "heart_rate", "power", "cadence"],
+    )
+
+    assert result["availability"]["state"] == "available"
+    assert result["capabilities"]["processed_data"]["http_status"] == 404
+    assert result["capabilities"]["activity_series"]["state"] == "available"
+    assert result["capabilities"]["fit_export"]["state"] == "unavailable"
+    assert [row["ventilation"] for row in result["raw_samples"]["data"]] == [80.0, 90.0, 96.4]
+    assert result["raw_samples"]["data"][1]["heart_rate"] == 140.0
+    assert result["raw_samples"]["data"][1]["power"] == 228.0
+    assert result["raw_samples"]["data"][1]["tidal_volume"] == 222.4
+    assert result["raw_samples"]["data"][1]["breathing_rate"] == 40.0
+    assert result["channels"]["power"]["source"] == "activity_series"
+    assert result["channels"]["tidal_volume"]["canonical_unit"] == "vol/breath"
+    assert result["channels"]["ventilation"]["canonical_unit"] == "L/min"
+
+
+async def test_legacy_processed_samples_still_outrank_the_activity_series() -> None:
+    client = ReadOnlyClient(
+        processed=[{"time": 0, "ve": 40.0}, {"time": 1, "ve": 41.0}, {"time": 2, "ve": 42.0}],
+        new_processed=[],
+        fit=_fit_bytes([]),
+    )
+    client.responses["/metrics-config/"] = _metrics_config()
+    client.responses[f"/v2/api/activities/{ACTIVITY_ID}/x/"] = {"x_length": 3, "x": _series_columns()}
+
+    result = await _analyze(client, channels=["ventilation"])
+
+    assert [row["ventilation"] for row in result["raw_samples"]["data"]] == [40.0, 41.0, 42.0]
+    assert result["channels"]["ventilation"]["source"] == "processed_data"

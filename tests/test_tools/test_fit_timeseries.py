@@ -114,6 +114,37 @@ class TestFetchFitBytes:
         assert result == b"dashboard-fit"
         client.get_raw.assert_awaited_once_with("/api/activities/activity-123/fit/")
 
+    async def test_falls_back_to_activity_files_content(self):
+        request = httpx.Request("GET", "https://api.tymewear.com/api/activities/activity-123/fit/")
+        denied = httpx.Response(404, request=request)
+
+        async def get_raw(path: str, **kwargs: object) -> httpx.Response:
+            if path == "/api/activities/activity-123/fit/":
+                raise httpx.HTTPStatusError("missing", request=request, response=denied)
+            if path == "/v2/api/activities/activity-123/files/fit/content/":
+                return _response(b"files-fit")
+            raise httpx.HTTPStatusError("missing", request=request, response=denied)
+
+        client = AsyncMock()
+        client.post_raw.side_effect = httpx.HTTPStatusError("missing", request=request, response=denied)
+        client.get_raw.side_effect = get_raw
+
+        result = await _fetch_fit_bytes(client, "activity-123")
+
+        assert result == b"files-fit"
+
+    async def test_allows_the_same_fit_bucket_in_a_regional_s3_host(self):
+        client = AsyncMock()
+        client.post_raw.return_value = _response(
+            b'{"url":"https://tymewear-production-files.s3.eu-central-1.amazonaws.com/exports/activity.fit"}',
+            content_type="application/json",
+        )
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"regional-fit", request=request))
+        async with httpx.AsyncClient(transport=transport) as download_client:
+            result = await _fetch_fit_bytes(client, "activity-123", download_client=download_client)
+
+        assert result == b"regional-fit"
+
     async def test_resolves_allowlisted_https_signed_url(self):
         client = AsyncMock()
         client.post_raw.return_value = _response(

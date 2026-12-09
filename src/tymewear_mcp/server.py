@@ -243,7 +243,8 @@ def _registered_tools() -> list[Tool]:
             name="tw_get_activity_analysis",
             description=(
                 "Get a compact, read-only activity analysis with reconciled timestamps, labeled summaries, "
-                "per-channel processed/FIT fallback samples, explicit capability states, and pagination. "
+                "per-channel processed data, dashboard activity-series, and FIT fallback samples, "
+                "explicit capability states, and pagination. "
                 "Tymewear FIT units vol/min, brpm, and vol/br are accepted as dashboard minute volume, "
                 "breathing rate, and tidal volume. Analytic sample coordinates require include_location=true."
             ),

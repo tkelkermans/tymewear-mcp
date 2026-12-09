@@ -14,6 +14,7 @@ from tymewear_mcp.tools._availability import AvailabilityState, availability_env
 from tymewear_mcp.tools._safe_values import finite_number, safe_name, safe_text, safe_unit
 from tymewear_mcp.tools.activities import get_activity
 from tymewear_mcp.tools.activity_files import get_activity_workout_zone_detection
+from tymewear_mcp.tools.activity_series import get_activity_series
 from tymewear_mcp.tools.breathing_data import get_new_processed_data, get_processed_data
 from tymewear_mcp.tools.exports import fetch_fit_bytes
 from tymewear_mcp.tools.fit_timeseries import MAX_PAGE_SIZE, decode_fit_timeseries
@@ -24,7 +25,7 @@ from tymewear_mcp.tools.ventilation_units import field_default_unit, resolve_sou
 
 MAX_ANALYSIS_PAGE_SIZE = 1000
 DURATION_TOLERANCE_SECONDS = 2
-_SOURCE_PRIORITY = ("processed_data", "new_processed_data", "fit_export")
+_SOURCE_PRIORITY = ("processed_data", "new_processed_data", "activity_series", "fit_export")
 _ELAPSED_FIELDS = ("elapsed_seconds", "elapsed_time", "time", "seconds", "second")
 _CHANNEL_ALIASES = {
     "ve": "ventilation",
@@ -87,13 +88,15 @@ _CAPABILITY_REASONS = frozenset(
         "feature_not_available",
         "fit_decode_failed",
         "fit_decoded_with_warnings",
+        "activity_series_not_available",
         "new_processed_data_not_available",
         "processed_data_not_available",
     }
 )
 _BREAKPOINT_NAMES = ("vt1", "vt2", "vo2max", "fatmax")
 _BREAKPOINT_METRIC_INDEXES = (12, 24)
-_OPTIONAL_CAPABILITIES = frozenset({"raw_zone_labels"})
+_OPTIONAL_CAPABILITIES = frozenset({"raw_zone_labels", "activity_series"})
+_LEGACY_SERIES_CAPABILITIES = frozenset({"processed_data", "new_processed_data", "fit_export"})
 _RAW_COMPLETENESS_FIELDS = {
     "ventilation": "predict_ve_v3",
     "elapsed": "predict_time_v3",
@@ -535,7 +538,9 @@ def _channel_detail(
 ) -> str | None:
     if reason in {"requested_channel_not_available", "channel_not_available"} and sample_count == 0:
         return (
-            f"No {channel} samples were found in processed data, new processed data, or the FIT export."
+            "No "
+            f"{channel} samples were found in processed data, new processed data, "
+            "the activity series, or the FIT export."
         )
     declared = sorted(
         unit
@@ -692,8 +697,9 @@ def _merge_sources(
     negative_count = 0
     after_duration_count = 0
     for source in _SOURCE_PRIORITY:
+        payload = sources.get(source)
         index, observed, negative, after_duration, source_unit_issues = _index_source(
-            sources[source],
+            payload if isinstance(payload, dict) else {},
             source=source,
             duration_seconds=duration_seconds,
             include_location=include_location,
@@ -1227,11 +1233,20 @@ async def tw_get_activity_analysis(
         get_profile(client),
         get_processed_data(client, activity_id, mode="full"),
         get_new_processed_data(client, activity_id),
+        get_activity_series(client, activity_id),
         get_activity_workout_zone_detection(client, activity_id),
         _decode_complete_fit(client, activity_id, include_location=include_location),
     )
     gathered = await asyncio.gather(*calls, return_exceptions=True)
-    detail_result, profile_result, processed_result, new_processed_result, wzd_result, fit_result = gathered
+    (
+        detail_result,
+        profile_result,
+        processed_result,
+        new_processed_result,
+        series_result,
+        wzd_result,
+        fit_result,
+    ) = gathered
     detail_capability, detail = _normalize_result(
         detail_result,
         source="activity_detail",
@@ -1251,6 +1266,11 @@ async def tw_get_activity_analysis(
         new_processed_result,
         source="new_processed_data",
         failure_reason="new_processed_data_request_failed",
+    )
+    series_capability, series = _normalize_series_result(
+        series_result,
+        source="activity_series",
+        failure_reason="activity_series_not_available",
     )
     wzd_capability, wzd = _normalize_result(
         wzd_result,
@@ -1280,6 +1300,7 @@ async def tw_get_activity_analysis(
         {
             "processed_data": processed,
             "new_processed_data": new_processed,
+            "activity_series": series,
             "fit_export": fit,
         },
         duration_seconds=duration_seconds,
@@ -1293,15 +1314,20 @@ async def tw_get_activity_analysis(
         "athlete_profile": profile_capability,
         "processed_data": processed_capability,
         "new_processed_data": new_processed_capability,
+        "activity_series": series_capability,
         "workout_zone_detection": wzd_capability,
         "fit_export": fit_capability,
         "activity_insights": _insights_capability(detail, wzd),
         "raw_zone_labels": _raw_zone_labels_capability(wzd, wzd_capability),
     }
+    optional_capabilities = set(_OPTIONAL_CAPABILITIES)
+    if series_capability["state"] == "available" and _source_records(series):
+        # The chart series replaced the retired processed-data and FIT routes.
+        optional_capabilities.update(_LEGACY_SERIES_CAPABILITIES)
     incomplete = any(
         capability["state"] != "available"
         for name, capability in capabilities.items()
-        if name not in _OPTIONAL_CAPABILITIES
+        if name not in optional_capabilities
     )
     summary = {
         "thresholds": _safe_thresholds(insights.get("thresholds")),

@@ -15,7 +15,7 @@ Tyme Wear makes the VitalPro chest strap, a wearable breathing sensor that measu
 - **Auto-authentication** with token caching and automatic re-auth on expiry
 - **Smart breathing data** with summary, window, and full modes to avoid context overflow
 - **Per-activity insights** (`tw_get_activity_insights`): detected VT1/VT2/VO2max with measured power-at-threshold, confidence scores, a truncated-test flag, and per-zone time/calories — in one call, no FIT parsing
-- **Compact activity analysis** (`tw_get_activity_analysis`): reconciled timestamps, labeled summary and capability states, per-channel processed/new-processed/FIT fallback, deterministic elapsed-second merging, and pagination. Tymewear's FIT units `vol/min`, `brpm`, and `vol/br` are accepted as the dashboard series
+- **Compact activity analysis** (`tw_get_activity_analysis`): reconciled timestamps, labeled summary and capability states, per-channel processed/new-processed/dashboard-series/FIT fallback, deterministic elapsed-second merging, and pagination. The dashboard chart route `GET /v2/api/activities/{id}/x/` supplies per-second samples when the retired processed-data routes 404. Tymewear's FIT units `vol/min`, `brpm`, and `vol/br` are accepted as the dashboard series
 - **Dashboard ventilation stream** (`tw_get_activity_stream`): VE, BR, TV, HR, power, and cadence with dashboard unit labels, an elapsed window, smoothing, and downsampling
 - **Interval stats** (`tw_get_activity_intervals`): avg/min/max/end for explicit intervals, FIT laps, or power work/recovery segments
 - **Slim activity payloads**: `tw_get_activity` and `tw_get_activity_workout_zone_detection` drop multi-MB per-second arrays by default (opt back in with `include=[...]`)
